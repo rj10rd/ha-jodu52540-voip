@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"jodu51642-openwrt/internal/config"
 	"jodu51642-openwrt/internal/epdg/netstack"
@@ -558,6 +559,32 @@ func (s *Server) handleLocalRegister(peer localSIPPeer, lineCfg config.LineConfi
 }
 
 func (s *Server) handleLocalSMS(peer localSIPPeer, lineCfg config.LineConfig, req *ua.Message) {
+	// Ignore non-text SIP MESSAGE payloads (e.g. Linphone typing indicators
+	// application/im-iscomposing+xml, IMDN delivery receipts, CPIM/encrypted blobs)
+	// so they are never forwarded as carrier SMS.
+	ct := strings.ToLower(strings.TrimSpace(req.Header("Content-Type")))
+	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+		ct = strings.TrimSpace(ct[:semi])
+	}
+	if ct != "" && ct != "text/plain" {
+		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 200, "OK"))
+		return
+	}
+	ce := strings.ToLower(strings.TrimSpace(req.Header("Content-Encoding")))
+	if ce != "" && ce != "identity" {
+		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 415, "Unsupported Media Type"))
+		return
+	}
+	if !utf8.Valid(req.Body) {
+		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 415, "Unsupported Media Type"))
+		return
+	}
+	text := string(req.Body)
+	if strings.TrimSpace(text) == "" || (strings.Contains(text, "<isComposing") && strings.Contains(text, "im-iscomposing")) {
+		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 200, "OK"))
+		return
+	}
+
 	s.mu.RLock()
 	lb := s.lines[lineCfg.ID]
 	s.mu.RUnlock()
@@ -572,7 +599,7 @@ func (s *Server) handleLocalSMS(peer localSIPPeer, lineCfg config.LineConfig, re
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := lb.SendMOSMS(ctx, destNum, string(req.Body)); err != nil {
+	if err := lb.SendMOSMS(ctx, destNum, text); err != nil {
 		s.writeLocalSIP(peer, ua.BuildResponseFor(req, 502, "Carrier SMS Failed"))
 		return
 	}
