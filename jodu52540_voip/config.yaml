@@ -1,6 +1,6 @@
 name: "JODU52540 Jio VoIP & SMS Gateway"
 description: "Jio VoWiFi (ePDG/IMS) to SIP & HTTP SMS gateway for JODU52540 ODU, ready for HA-Phone (Asterisk) and Home Assistant."
-version: "1.0.0"
+version: "1.0.1"
 slug: "jodu52540_voip"
 arch:
   - amd64
