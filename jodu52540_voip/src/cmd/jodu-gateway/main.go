@@ -174,6 +174,7 @@ func run() error {
 	defer server.Close()
 	fmt.Println("SIP listener ready", ip+":"+port)
 	if *mode == "serve" {
+		m.ensureIMSPDP(ctx)
 		addr := *apiAddr
 		if addr == "" {
 			addr = "127.0.0.1:18088"
