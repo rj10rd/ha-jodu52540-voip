@@ -274,6 +274,20 @@ func unpackBandwidthEfficientAMR(b []byte) []byte {
 	return out
 }
 
+// Exact AMR-NB speech bit counts per frame type (3GPP TS 26.101 / RFC 4867 Table 2).
+var amrNBSpeechBits = [16]int{
+	95,  // FT 0: MR475 (4.75 kbps)
+	103, // FT 1: MR515 (5.15 kbps)
+	118, // FT 2: MR59  (5.90 kbps)
+	134, // FT 3: MR67  (6.70 kbps)
+	148, // FT 4: MR74  (7.40 kbps)
+	159, // FT 5: MR795 (7.95 kbps)
+	204, // FT 6: MR102 (10.2 kbps)
+	244, // FT 7: MR122 (12.2 kbps)
+	39,  // FT 8: AMR SID
+	0, 0, 0, 0, 0, 0, 0,
+}
+
 func packBandwidthEfficientAMR(raw []byte) []byte {
 	// raw[0] is TOC: bit7=F, bit6..3=FT, bit2=Q
 	toc := raw[0]
@@ -281,13 +295,17 @@ func packBandwidthEfficientAMR(raw []byte) []byte {
 	ft := (toc >> 3) & 0x0F
 	q := (toc >> 2) & 1
 	speech := raw[1:]
-	totalBits := 10 + len(speech)*8
+	speechBits := len(speech) * 8
+	if int(ft) < len(amrNBSpeechBits) && amrNBSpeechBits[ft] > 0 && amrNBSpeechBits[ft] <= speechBits {
+		speechBits = amrNBSpeechBits[ft]
+	}
+	totalBits := 10 + speechBits
 	out := make([]byte, (totalBits+7)/8)
 	// CMR = 15 (1111)
 	out[0] = 0xF0 | (f << 3) | (ft >> 1)
 	out[1] = ((ft & 1) << 7) | (q << 6)
 
-	for bitIdx := 0; bitIdx < len(speech)*8; bitIdx++ {
+	for bitIdx := 0; bitIdx < speechBits; bitIdx++ {
 		val := (speech[bitIdx/8] >> uint(7-(bitIdx%8))) & 1
 		dstBit := 10 + bitIdx
 		out[dstBit/8] |= val << uint(7-(dstBit%8))
