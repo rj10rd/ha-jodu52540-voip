@@ -120,7 +120,11 @@ func (m *modem) queryTelnet(ctx context.Context, at string) (string, error) {
 }
 
 func (m *modem) query(ctx context.Context, at string) (string, error) {
-	if at != "AT+CIMI" && at != "AT+CGSN" && !cardQuery.MatchString(at) {
+	allowed := at == "AT+CIMI" || at == "AT+CGSN" || at == "AT+CGDCONT?" ||
+		at == `AT+CGDCONT=2,"IPV4V6","ims"` ||
+		at == "AT+CGACT?" || at == "AT+CGACT=0,2" || at == "AT+CGACT=1,2" ||
+		cardQuery.MatchString(at)
+	if !allowed {
 		return "", errors.New("unsupported modem operation")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
@@ -288,6 +292,20 @@ func safeError(stage string, err error) error {
 		return fmt.Errorf("%s: %w", stage, err)
 	}
 	return fmt.Errorf("%s failed", stage)
+}
+
+func (m *modem) ensureIMSPDP(ctx context.Context) {
+	cgd, err := m.query(ctx, "AT+CGDCONT?")
+	if err == nil && !strings.Contains(strings.ToLower(cgd), `"ims"`) {
+		_, _ = m.query(ctx, `AT+CGDCONT=2,"IPV4V6","ims"`)
+		time.Sleep(1 * time.Second)
+	}
+	_, _ = m.query(ctx, "AT+CGACT=0,2")
+	time.Sleep(1 * time.Second)
+	if _, err := m.query(ctx, "AT+CGACT=1,2"); err == nil {
+		fmt.Println("IMS PDP context 2 activated on ODU")
+	}
+	time.Sleep(2 * time.Second)
 }
 
 func (m *modem) inspect(ctx context.Context) (identity, error) {
