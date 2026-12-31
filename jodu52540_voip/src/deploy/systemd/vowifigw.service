@@ -1,0 +1,33 @@
+[Unit]
+Description=VoWiFiGW (Multi-SIM Pure-Userspace SWu/IMS SIP Engine)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs cleanly without root! Requires user to be in 'plugdev' group with 90-vowifigw-ccid.rules installed.
+User=vowifigw
+Group=plugdev
+SupplementaryGroups=plugdev
+WorkingDirectory=/var/lib/vowifigw
+ExecStart=/usr/local/bin/vowifigw -config /etc/vowifigw/config.yaml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillSignal=SIGTERM
+
+# Environment overrides (optional)
+Environment=VOWIFIGW_DATA_DIR=/var/lib/vowifigw
+Environment=VOWIFIGW_HAL_DRIVER=auto
+
+# Ubuntu 26.04 systemd hardening (zero CAP_NET_ADMIN / zero TUN required!)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vowifigw /etc/vowifigw
+DeviceAllow=/dev/bus/usb/* rw
+DeviceAllow=char-usb_device rw
+
+[Install]
+WantedBy=multi-user.target

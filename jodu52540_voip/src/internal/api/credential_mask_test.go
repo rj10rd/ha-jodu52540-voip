@@ -1,0 +1,246 @@
+package api
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"jodu51642-openwrt/internal/config"
+	"jodu51642-openwrt/internal/logging"
+	"jodu51642-openwrt/internal/supervisor"
+)
+
+func newCredentialTestServer(t *testing.T) *Server {
+	t.Helper()
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logHub := logging.NewHub("info", 50, io.Discard)
+	return &Server{
+		cfgMgr: cfgMgr,
+		supMgr: supervisor.NewManager(t.Context(), cfgMgr, nil, logHub, nil),
+		logHub: logHub,
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		mux:    http.NewServeMux(),
+	}
+}
+
+func runJSONHandler(t *testing.T, handler http.HandlerFunc, method, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "/", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	return rec
+}
+
+func TestLineAPIMasksAndPreservesCredentialPasswords(t *testing.T) {
+	s := newCredentialTestServer(t)
+	const (
+		sipPassword    = "sip-secret-2026"
+		webrtcPassword = "webrtc-secret-2026"
+	)
+	create := `{
+		"id":"1","name":"Test","enabled":false,
+		"sip_accounts":[{"username":"alice","password":"` + sipPassword + `"}],
+		"webrtc":{"enabled":true,"username":"webrtc-1","password":"` + webrtcPassword + `"}
+	}`
+	rec := runJSONHandler(t, s.handleUpsertLine, http.MethodPost, create)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create line status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	if !strings.Contains(raw, `"password":"`+sipPassword+`"`) {
+		t.Fatalf("line response lacks SIP password: %s", raw)
+	}
+	if strings.Contains(raw, webrtcPassword) {
+		t.Fatalf("line response leaked WebRTC password: %s", raw)
+	}
+	if !strings.Contains(raw, `"has_password":true`) {
+		t.Fatalf("line response lacks has_password flags: %s", raw)
+	}
+
+	rec = runJSONHandler(t, s.handleListLines, http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list lines status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw = rec.Body.String()
+	if !strings.Contains(raw, `"password":"`+sipPassword+`"`) {
+		t.Fatalf("GET /api/lines lacks SIP password: %s", raw)
+	}
+	if strings.Contains(raw, webrtcPassword) {
+		t.Fatalf("GET /api/lines leaked WebRTC password: %s", raw)
+	}
+	if !strings.Contains(raw, `"has_password":true`) {
+		t.Fatalf("GET /api/lines lacks has_password flags: %s", raw)
+	}
+
+	// Blank passwords on an existing username must preserve the saved secrets.
+	update := `{
+		"id":"1","name":"Test updated","enabled":false,
+		"sip_accounts":[{"username":"alice","password":""}],
+		"webrtc":{"enabled":true,"username":"webrtc-1","password":""}
+	}`
+	rec = runJSONHandler(t, s.handleUpsertLine, http.MethodPost, update)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update line status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	snap := s.cfgMgr.Snapshot()
+	if len(snap.Lines) != 1 || snap.Lines[0].SIPAccounts[0].Password != sipPassword {
+		t.Fatalf("SIP password was not preserved: %+v", snap.Lines[0].SIPAccounts)
+	}
+	if snap.Lines[0].WebRTC.Password != webrtcPassword {
+		t.Fatal("WebRTC password was not preserved")
+	}
+
+	// A renamed account has no matching saved password and must not be accepted
+	// with an empty password.
+	create = `{
+		"id":"1","name":"Test updated","enabled":false,
+		"sip_accounts":[{"username":"bob","password":""}],
+		"webrtc":{"enabled":true,"username":"webrtc-1","password":""}
+	}`
+	rec = runJSONHandler(t, s.handleUpsertLine, http.MethodPost, create)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("empty password for new username status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSettingsAPIMasksPreservesAndClearsNotificationSecrets(t *testing.T) {
+	s := newCredentialTestServer(t)
+	const (
+		webhookSecret   = "webhook-secret-2026"
+		botToken        = "telegram-token-2026"
+		telegramProxyPW = "telegram-proxy-secret-2026"
+	)
+	payload := `{"notifications":{
+		"webhook":{"enabled":true,"url":"https://example.com/hook","secret":"` + webhookSecret + `","incoming_sms":true},
+		"telegram":{
+			"enabled":true,"bot_token":"` + botToken + `","chat_id":"12345","incoming_call":true,
+			"api_url":"http://127.0.0.1:8081/base/",
+			"proxy":{"enabled":true,"address":"127.0.0.1:1080","username":"tgproxy","password":"` + telegramProxyPW + `"}
+		}
+	}}`
+	rec := runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, payload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	if strings.Contains(raw, botToken) || strings.Contains(raw, telegramProxyPW) {
+		t.Fatalf("settings response leaked a notification secret: %s", raw)
+	}
+	if !strings.Contains(raw, `"secret":"`+webhookSecret+`"`) {
+		t.Fatalf("settings response missing webhook secret: %s", raw)
+	}
+	if !strings.Contains(raw, `"has_secret":true`) || !strings.Contains(raw, `"has_token":true`) {
+		t.Fatalf("settings response lacks has_secret/has_token: %s", raw)
+	}
+	if !strings.Contains(raw, `"api_url":"http://127.0.0.1:8081/base"`) ||
+		!strings.Contains(raw, `"proxy":{"enabled":true`) {
+		t.Fatalf("settings response lacks Telegram API URL or proxy: %s", raw)
+	}
+	saved := s.cfgMgr.Snapshot().Notifications
+	if saved.Webhook.Secret != webhookSecret || saved.Telegram.BotToken != botToken {
+		t.Fatalf("notification secrets were not saved")
+	}
+	if saved.Telegram.Proxy.Password != telegramProxyPW || !saved.Telegram.Proxy.Enabled {
+		t.Fatalf("Telegram proxy was not saved: %+v", saved.Telegram.Proxy)
+	}
+	// Omitted webhook secret and blank Telegram write-only fields keep saved values.
+	preserve := `{"notifications":{
+		"webhook":{"enabled":true,"url":"https://example.com/hook","incoming_sms":true},
+		"telegram":{"enabled":true,"bot_token":"","chat_id":"12345","incoming_call":true,"api_url":"http://127.0.0.1:8081/base"}
+	}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, preserve)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("preserve settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	saved = s.cfgMgr.Snapshot().Notifications
+	if saved.Webhook.Secret != webhookSecret || saved.Telegram.BotToken != botToken {
+		t.Fatalf("omitted/blank notification fields did not preserve saved secrets")
+	}
+	if saved.Telegram.Proxy.Password != telegramProxyPW || saved.Telegram.Proxy.Username != "tgproxy" {
+		t.Fatalf("omitted Telegram proxy fields did not preserve saved proxy: %+v", saved.Telegram.Proxy)
+	}
+	clearPayload := `{"notifications":{
+		"webhook":{"enabled":true,"url":"https://example.com/hook","clear_secret":true,"incoming_sms":true},
+		"telegram":{
+			"enabled":true,"clear_token":true,"chat_id":"12345","incoming_call":true,
+			"api_url":"http://127.0.0.1:8081/base",
+			"proxy":{"enabled":true,"address":"127.0.0.1:1080","username":"tgproxy"},
+			"clear_proxy_password":true
+		}
+	}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, clearPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	saved = s.cfgMgr.Snapshot().Notifications
+	if saved.Webhook.Secret != "" || saved.Telegram.BotToken != "" {
+		t.Fatalf("clear flags did not clear notification secrets")
+	}
+	// Sending explicit empty string for webhook.secret clears it too.
+	s.cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Webhook.Secret = webhookSecret
+	})
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, `{"notifications":{"webhook":{"secret":""}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty webhook secret status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := s.cfgMgr.Snapshot().Notifications.Webhook.Secret; got != "" {
+		t.Fatalf("explicit empty webhook secret did not clear saved secret: %q", got)
+	}
+	if saved.Telegram.Proxy.Password != "" || saved.Telegram.Proxy.Username != "tgproxy" {
+		t.Fatalf("clear_proxy_password did not clear the Telegram proxy password: %+v", saved.Telegram.Proxy)
+	}
+	var decoded struct {
+		Settings struct {
+			Notifications config.NotificationsConfig `json:"notifications"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Settings.Notifications.Webhook.HasSecret || decoded.Settings.Notifications.Telegram.HasToken ||
+		decoded.Settings.Notifications.Telegram.Proxy.HasPassword {
+		t.Fatalf("cleared settings still report secrets: %+v", decoded.Settings.Notifications)
+	}
+
+	invalid := `{"notifications":{"telegram":{"api_url":"ftp://invalid.example.com"}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, invalid)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid Telegram API URL status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Update and preserve Telegram disconnect alert settings, and reject negative interval.
+	updateAlert := `{"notifications":{"telegram":{"enabled":true,"chat_id":"12345","disconnect_alert":false,"alert_repeat_interval_sec":900}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, updateAlert)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update alert settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tg := s.cfgMgr.Snapshot().Notifications.Telegram
+	if tg.DisconnectAlert || tg.AlertRepeatIntervalSec != 900 {
+		t.Fatalf("unexpected updated alert settings: disconnect_alert=%v repeat=%d", tg.DisconnectAlert, tg.AlertRepeatIntervalSec)
+	}
+
+	omitAlert := `{"notifications":{"telegram":{"enabled":true,"chat_id":"12345"}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, omitAlert)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("omit alert settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tg = s.cfgMgr.Snapshot().Notifications.Telegram
+	if tg.DisconnectAlert || tg.AlertRepeatIntervalSec != 900 {
+		t.Fatalf("omitted alert settings were not preserved: disconnect_alert=%v repeat=%d", tg.DisconnectAlert, tg.AlertRepeatIntervalSec)
+	}
+
+	negAlert := `{"notifications":{"telegram":{"alert_repeat_interval_sec":-1}}}`
+	rec = runJSONHandler(t, s.handleUpdateSettings, http.MethodPut, negAlert)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative alert interval status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

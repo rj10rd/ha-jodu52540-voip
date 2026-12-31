@@ -1,0 +1,24 @@
+name: "JODU52540 Jio VoIP & SMS Gateway"
+description: "Jio VoWiFi (ePDG/IMS) to SIP & HTTP SMS gateway for JODU52540 ODU, ready for HA-Phone (Asterisk) and Home Assistant."
+version: "1.0.0"
+slug: "jodu52540_voip"
+arch:
+  - amd64
+startup: services
+boot: auto
+init: false
+host_network: true
+options:
+  odu_telnet_addr: "192.168.225.1:2323"
+  sip_ip: "auto"
+  sip_port: 5065
+  api_addr: "127.0.0.1:18088"
+  sip_password: ""
+  verbose: false
+schema:
+  odu_telnet_addr: str
+  sip_ip: str
+  sip_port: port
+  api_addr: str
+  sip_password: password?
+  verbose: bool

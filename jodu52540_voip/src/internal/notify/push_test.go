@@ -1,0 +1,585 @@
+package notify
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"jodu51642-openwrt/internal/config"
+	"jodu51642-openwrt/internal/epdg"
+	"jodu51642-openwrt/internal/supervisor"
+)
+
+func TestTelegramSendURL(t *testing.T) {
+	got, err := telegramSendURL("", "123456:secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://api.telegram.org/bot123456:secret/sendMessage" {
+		t.Fatalf("default Telegram URL = %q", got)
+	}
+	got, err = telegramSendURL("https://telegram.example.com/custom/", "123456:secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://telegram.example.com/custom/bot123456:secret/sendMessage" {
+		t.Fatalf("custom Telegram URL = %q", got)
+	}
+	if _, err := telegramSendURL("ftp://invalid.example.com", "123456:secret"); err == nil {
+		t.Fatal("invalid Telegram API URL accepted")
+	}
+	redacted := redactTelegramSecret(`Post "https://api.telegram.org/bot123456:secret/sendMessage": failed`, "123456:secret")
+	if redacted != `Post "https://api.telegram.org/bot[redacted]/sendMessage": failed` {
+		t.Fatalf("telegram error was not redacted: %q", redacted)
+	}
+}
+
+func TestTelegramUsesItsOwnSOCKS5Proxy(t *testing.T) {
+	requestCh := make(chan *http.Request, 1)
+	bodyCh := make(chan map[string]any, 1)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCh <- r
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodyCh <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+
+	proxyAddr, hits, closeProxy := startTelegramTestSOCKS5(t)
+	defer closeProxy()
+
+	d := &Dispatcher{
+		client: &http.Client{Timeout: 2 * time.Second},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	tg := config.TelegramConfig{
+		Enabled:  true,
+		BotToken: "123456:secret",
+		ChatID:   "12345",
+		APIURL:   api.URL + "/custom",
+		Proxy: config.SOCKS5Config{
+			Enabled:  true,
+			Address:  proxyAddr,
+			IPFamily: "prefer_ipv4",
+		},
+	}
+	d.postTelegram(tg, "hello telegram")
+
+	if hits.Load() == 0 {
+		t.Fatal("Telegram request did not use the configured SOCKS5 proxy")
+	}
+	select {
+	case req := <-requestCh:
+		if req.URL.Path != "/custom/bot123456:secret/sendMessage" {
+			t.Fatalf("Telegram API path = %q", req.URL.Path)
+		}
+		body := <-bodyCh
+		if body["chat_id"] != "12345" || body["text"] != "hello telegram" {
+			t.Fatalf("unexpected Telegram body: %#v", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Telegram API request was not received")
+	}
+}
+
+func startTelegramTestSOCKS5(t *testing.T) (string, *atomic.Int64, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock SOCKS5: %v", err)
+	}
+	var hits atomic.Int64
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var greeting [2]byte
+				if _, err := io.ReadFull(c, greeting[:]); err != nil || greeting[0] != 5 {
+					return
+				}
+				methods := make([]byte, int(greeting[1]))
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				if _, err := c.Write([]byte{5, 0}); err != nil {
+					return
+				}
+				var req [4]byte
+				if _, err := io.ReadFull(c, req[:]); err != nil || req[0] != 5 || req[1] != 1 {
+					return
+				}
+				host, err := readSOCKS5Host(c, req[3])
+				if err != nil {
+					return
+				}
+				var portBuf [2]byte
+				if _, err := io.ReadFull(c, portBuf[:]); err != nil {
+					return
+				}
+				target, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(portBuf[:])))), 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer target.Close()
+				hits.Add(1)
+				if _, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+					return
+				}
+				done := make(chan struct{}, 2)
+				go func() {
+					_, _ = io.Copy(target, c)
+					done <- struct{}{}
+				}()
+				go func() {
+					_, _ = io.Copy(c, target)
+					done <- struct{}{}
+				}()
+				<-done
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), &hits, func() { _ = ln.Close() }
+}
+
+func readSOCKS5Host(r io.Reader, atyp byte) (string, error) {
+	switch atyp {
+	case 1:
+		var ip [4]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		return net.IP(ip[:]).String(), nil
+	case 3:
+		var n [1]byte
+		if _, err := io.ReadFull(r, n[:]); err != nil {
+			return "", err
+		}
+		host := make([]byte, int(n[0]))
+		if _, err := io.ReadFull(r, host); err != nil {
+			return "", err
+		}
+		return string(host), nil
+	case 4:
+		var ip [16]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", err
+		}
+		return net.IP(ip[:]).String(), nil
+	default:
+		return "", io.ErrUnexpectedEOF
+	}
+}
+
+func TestTelegramDisconnectRepeatAndRecoveryAlerts(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "zh-CN"
+		c.Notifications.Telegram.Enabled = true
+		c.Notifications.Telegram.BotToken = "123456:secret"
+		c.Notifications.Telegram.ChatID = "99999"
+		c.Notifications.Telegram.DisconnectAlert = true
+		c.Notifications.Telegram.AlertRepeatIntervalSec = 1800
+	})
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "giffgaff <UK>",
+		Enabled:     true,
+		IMSI:        "234101234567890",
+		MSISDN:      "+447700900123",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var sent []string
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.nowFn = func() time.Time { return now }
+	d.sendTelegramFn = func(_ config.TelegramConfig, htmlText string) {
+		mu.Lock()
+		sent = append(sent, htmlText)
+		mu.Unlock()
+	}
+
+	// Normal initial handshake must not emit alerts.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseTunnelSetup, ReasonCode: "tunnel_setup", ReasonText: "Establishing..."})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistering, ReasonCode: "registering", ReasonText: "Registering..."})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok", IMSRegistered: true})
+	if len(sent) != 0 {
+		t.Fatalf("normal startup emitted unexpected alerts: %v", sent)
+	}
+
+	// Tunnel failure with underscores and HTML chars must send 1 immediate alert, properly escaped.
+	d.ObserveLineStatus(supervisor.LineStatus{
+		LineID:     "1",
+		Phase:      supervisor.PhaseTunnelSetup,
+		ReasonCode: "tunnel_network",
+		ReasonText: "IKE_AUTH timeout <peer>",
+		Tunnel:     epdg.StatusSnapshot{State: epdg.StateDown, ReasonCode: "tunnel_network", ReasonText: "IKE_AUTH timeout <peer>"},
+	})
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 immediate alert, got %d: %v", len(sent), sent)
+	}
+	if !strings.Contains(sent[0], "DOWN · tunnel_network") ||
+		!strings.Contains(sent[0], "IKE_AUTH timeout &lt;peer&gt;") ||
+		!strings.Contains(sent[0], "giffgaff &lt;UK&gt;") {
+		t.Fatalf("unexpected alert payload: %s", sent[0])
+	}
+
+	// Auto-retries before 1800s must not spam duplicate alerts.
+	now = now.Add(300 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseTunnelSetup, ReasonCode: "tunnel_setup", ReasonText: "Establishing..."})
+	d.ObserveLineStatus(supervisor.LineStatus{
+		LineID:     "1",
+		Phase:      supervisor.PhaseTunnelSetup,
+		ReasonCode: "tunnel_network",
+		ReasonText: "IKE_AUTH timeout <peer>",
+		Tunnel:     epdg.StatusSnapshot{State: epdg.StateDown, ReasonCode: "tunnel_network", ReasonText: "IKE_AUTH timeout <peer>"},
+	})
+	d.CheckPendingAlerts()
+	if len(sent) != 1 {
+		t.Fatalf("expected repeat suppression before 1800s, got %d alerts: %v", len(sent), sent)
+	}
+
+	// At t + 1800s while retrying, CheckPendingAlerts must send 1 repeat reminder carrying underlying fault reason.
+	now = now.Add(1500 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseTunnelSetup, ReasonCode: "tunnel_setup", ReasonText: "Establishing..."})
+	if len(sent) != 2 {
+		t.Fatalf("expected 1 repeat reminder at 1800s, got %d: %v", len(sent), sent)
+	}
+	if !strings.Contains(sent[1], "持续未恢复提醒") ||
+		!strings.Contains(sent[1], "30m0s") ||
+		!strings.Contains(sent[1], "IKE_AUTH timeout &lt;peer&gt;") {
+		t.Fatalf("unexpected repeat payload: %s", sent[1])
+	}
+
+	// Re-registering back to OK must send 1 recovery notification with total downtime.
+	now = now.Add(600 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok", IMSRegistered: true})
+	if len(sent) != 3 {
+		t.Fatalf("expected 1 recovery notification, got %d: %v", len(sent), sent)
+	}
+	if !strings.Contains(sent[2], "已恢复上线") || !strings.Contains(sent[2], "40m0s") {
+		t.Fatalf("unexpected recovery payload: %s", sent[2])
+	}
+
+	// Unplug sends immediate NO_CARD alert; manual STOP clears incident so no repeat reminder fires.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "SIM card or USB reader unplugged"})
+	if len(sent) != 4 || !strings.Contains(sent[3], "NO_CARD") {
+		t.Fatalf("expected NO_CARD alert, got %v", sent)
+	}
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseStopped, ReasonCode: "stopped"})
+	now = now.Add(3600 * time.Second)
+	d.CheckPendingAlerts()
+	if len(sent) != 4 {
+		t.Fatalf("manual stop did not clear active incident: %v", sent)
+	}
+
+	// Static unplug incident repeats on CheckPendingAlerts without any new status update.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseNoCard, ReasonCode: "no_card", ReasonText: "SIM card or USB reader unplugged"})
+	now = now.Add(1800 * time.Second)
+	d.CheckPendingAlerts()
+	if len(sent) != 6 || !strings.Contains(sent[5], "NO_CARD") || !strings.Contains(sent[5], "30m0s") {
+		t.Fatalf("expected static repeat reminder, got %v", sent)
+	}
+
+	// Shutdown context suppresses further alerts.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d.SetContext(ctx)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok"})
+	if len(sent) != 6 {
+		t.Fatalf("shutdown context did not suppress alert: %v", sent)
+	}
+}
+
+func TestPostTelegramHTMLUsesHTMLParseMode(t *testing.T) {
+	bodyCh := make(chan map[string]any, 1)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodyCh <- body
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer api.Close()
+
+	d := &Dispatcher{
+		client: &http.Client{Timeout: 2 * time.Second},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	tg := config.TelegramConfig{
+		Enabled:  true,
+		BotToken: "123456:secret",
+		ChatID:   "12345",
+		APIURL:   api.URL,
+	}
+	d.postTelegramHTML(tg, "<b>NO_CARD</b> IKE_AUTH")
+	select {
+	case body := <-bodyCh:
+		if body["parse_mode"] != "HTML" || body["text"] != "<b>NO_CARD</b> IKE_AUTH" {
+			t.Fatalf("unexpected Telegram HTML payload: %#v", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Telegram HTML request not received")
+	}
+}
+
+func TestManualReconnectDoesNotAlertAndNeverFormatsDownOK(t *testing.T) {
+	if got := formatAlertStatus(supervisor.PhaseTunnelSetup, "ok", true); got != "DOWN" {
+		t.Fatalf("formatAlertStatus(DOWN, ok) = %q, want DOWN", got)
+	}
+	if got := formatAlertStatus(supervisor.PhaseTunnelSetup, "", true); got != "DOWN" {
+		t.Fatalf("formatAlertStatus(DOWN, empty) = %q, want DOWN", got)
+	}
+	if got := formatAlertStatus(supervisor.PhaseTunnelSetup, "tunnel_network", true); got != "DOWN · tunnel_network" {
+		t.Fatalf("formatAlertStatus(DOWN, tunnel_network) = %q, want DOWN · tunnel_network", got)
+	}
+
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.Enabled = true
+		c.Notifications.Telegram.BotToken = "123456:secret"
+		c.Notifications.Telegram.ChatID = "99999"
+		c.Notifications.Telegram.DisconnectAlert = true
+		c.Notifications.Telegram.AlertRepeatIntervalSec = 1800
+	})
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "giffgaff",
+		Enabled:     true,
+		IMSI:        "234101234567890",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var sent []string
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.sendTelegramFn = func(_ config.TelegramConfig, htmlText string) {
+		sent = append(sent, htmlText)
+	}
+
+	// Online -> manual stop / manual reconnect -> re-connecting -> online must emit 0 alerts.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok", IMSRegistered: true})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseStopped, ReasonCode: "stopped"})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseTunnelSetup, ReasonCode: "tunnel_setup"})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistering, ReasonCode: "registering"})
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok", IMSRegistered: true})
+	if len(sent) != 0 {
+		t.Fatalf("manual reconnect emitted unexpected alerts: %v", sent)
+	}
+
+	// A stale StateDown with ReasonCode=="ok" while not online must not be treated as a fault alert.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseStopped, ReasonCode: "stopped"})
+	d.ObserveLineStatus(supervisor.LineStatus{
+		LineID:     "1",
+		Phase:      supervisor.PhaseTunnelSetup,
+		ReasonCode: "ok",
+		Tunnel:     epdg.StatusSnapshot{State: epdg.StateDown, ReasonCode: "ok"},
+	})
+	if len(sent) != 0 {
+		t.Fatalf("StateDown with ok reason emitted unexpected alert: %v", sent)
+	}
+}
+
+func TestStartupNotificationAndGraceWindow(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "en"
+		c.Notifications.Telegram.Enabled = true
+		c.Notifications.Telegram.BotToken = "123456:secret"
+		c.Notifications.Telegram.ChatID = "99999"
+		c.Notifications.Telegram.DisconnectAlert = true
+		c.Notifications.Telegram.AlertRepeatIntervalSec = 1800
+	})
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "1",
+		Name:        "SIM 234-10",
+		Enabled:     true,
+		IMSI:        "234101234567890",
+		MSISDN:      "+447700900123",
+		SIPAccounts: []config.SIPAccount{{Username: "sim1", Password: "secret-password-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgMgr.UpsertLine(config.LineConfig{
+		ID:          "2",
+		Name:        "Disabled SIM",
+		Enabled:     false,
+		IMSI:        "234101234567891",
+		SIPAccounts: []config.SIPAccount{{Username: "sim2", Password: "secret-password-2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 30, 11, 30, 0, 0, time.UTC)
+	var sent []string
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	d.nowFn = func() time.Time { return now }
+	d.sendTelegramFn = func(_ config.TelegramConfig, htmlText string) {
+		sent = append(sent, htmlText)
+	}
+
+	// 1. NotifyStartup sends startup notification listing only enabled lines.
+	d.NotifyStartup(20 * time.Second)
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 startup notification, got %d: %v", len(sent), sent)
+	}
+	if !strings.Contains(sent[0], "🚀") ||
+		!strings.Contains(sent[0], "SIM 234-10 (+447700900123)") ||
+		strings.Contains(sent[0], "Disabled SIM") {
+		t.Fatalf("unexpected startup payload: %s", sent[0])
+	}
+
+	// 2. Transient NO_CARD during startup grace window must not alert, nor trigger recovery when reaching OK.
+	d.ObserveLineStatus(supervisor.LineStatus{
+		LineID:     "1",
+		Phase:      supervisor.PhaseNoCard,
+		ReasonCode: "no_card",
+		ReasonText: "SIM card not present in any connected reader",
+	})
+	d.CheckPendingAlerts()
+	if len(sent) != 1 {
+		t.Fatalf("startup grace suppressed alert failed, got %d: %v", len(sent), sent)
+	}
+	now = now.Add(5 * time.Second)
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseRegistered, ReasonCode: "ok", IMSRegistered: true})
+	if len(sent) != 1 {
+		t.Fatalf("reaching OK after suppressed startup incident emitted unexpected message: %v", sent)
+	}
+
+	// 3. A line still genuinely stuck in NO_CARD after the 20s grace window must alert via CheckPendingAlerts.
+	d.ObserveLineStatus(supervisor.LineStatus{LineID: "1", Phase: supervisor.PhaseStopped, ReasonCode: "stopped"})
+	d.ObserveLineStatus(supervisor.LineStatus{
+		LineID:     "1",
+		Phase:      supervisor.PhaseNoCard,
+		ReasonCode: "no_card",
+		ReasonText: "SIM card not present in any connected reader",
+	})
+	if len(sent) != 1 {
+		t.Fatalf("NO_CARD inside grace window emitted alert early: %v", sent)
+	}
+	now = now.Add(16 * time.Second) // t = +21s, past 20s grace
+	d.CheckPendingAlerts()
+	if len(sent) != 2 || !strings.Contains(sent[1], "NO_CARD") || !strings.Contains(sent[1], "Disconnect / Fault Alert") {
+		t.Fatalf("expected fault alert after grace expiry, got %v", sent)
+	}
+}
+
+func TestNotifyAPISMSFailureReusesDisconnectAlertToggle(t *testing.T) {
+	cfgMgr, err := config.LoadOrInit(filepath.Join(t.TempDir(), "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Language = "en"
+		c.Notifications.Telegram = config.TelegramConfig{
+			Enabled:         true,
+			BotToken:        "123:tok",
+			ChatID:          "999",
+			DisconnectAlert: true,
+		}
+	})
+
+	d := NewDispatcher(cfgMgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	d.nowFn = func() time.Time { return now }
+
+	var sent []string
+	d.sendTelegramFn = func(_ config.TelegramConfig, htmlText string) {
+		sent = append(sent, htmlText)
+	}
+
+	// Activate startup grace window; API SMS failures must NOT be suppressed during startup grace.
+	d.NotifyStartup(20 * time.Second)
+	if len(sent) != 1 {
+		t.Fatalf("expected startup notice, got %d: %v", len(sent), sent)
+	}
+
+	line := config.LineConfig{ID: "1", Name: "UK <Main>", IMSI: "234101234567890", MSISDN: "+447700900001"}
+	longBody := strings.Repeat("A", 210) + "&<end>"
+	d.NotifyAPISMSFailure(APISMSFailureAlert{
+		Line:       &line,
+		IMSI:       line.IMSI,
+		To:         "+447700900123",
+		Body:       longBody,
+		HTTPStatus: http.StatusBadGateway,
+		Reason:     "SIP 503 <temp> & retry",
+	})
+	if len(sent) != 2 {
+		t.Fatalf("expected API failure alert during grace window, got %d: %v", len(sent), sent)
+	}
+	msg := sent[1]
+	for _, want := range []string{
+		"VoWiFi API SMS Send Failed",
+		"UK &lt;Main&gt; (+447700900001)",
+		"234101234567890",
+		"+447700900123",
+		"HTTP 502",
+		"SIP 503 &lt;temp&gt; &amp; retry",
+		strings.Repeat("A", 200) + "...",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("alert message missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "&lt;end&gt;") {
+		t.Fatalf("body was not truncated at 200 runes:\n%s", msg)
+	}
+
+	// HTTPStatus == 0 renders SMSC RP-ERROR stage.
+	d.NotifyAPISMSFailure(APISMSFailureAlert{
+		Line:   &line,
+		To:     "+447700900123",
+		Reason: "SMSC rejected SMS: RP-Cause 21",
+	})
+	if len(sent) != 3 || !strings.Contains(sent[2], "SMSC Submit Report (RP-ERROR)") {
+		t.Fatalf("expected RP-ERROR stage message, got %v", sent[2:])
+	}
+
+	// DisconnectAlert=false disables alert.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.DisconnectAlert = false
+	})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{HTTPStatus: http.StatusBadRequest, Reason: "bad json"})
+	if len(sent) != 3 {
+		t.Fatalf("expected alert suppressed when disconnect_alert=false, got %d", len(sent))
+	}
+
+	// Telegram.Enabled=false disables alert even when DisconnectAlert=true.
+	cfgMgr.UpdateGlobal(func(c *config.Config) {
+		c.Notifications.Telegram.DisconnectAlert = true
+		c.Notifications.Telegram.Enabled = false
+	})
+	d.NotifyAPISMSFailure(APISMSFailureAlert{HTTPStatus: http.StatusBadRequest, Reason: "bad json"})
+	if len(sent) != 3 {
+		t.Fatalf("expected alert suppressed when telegram.enabled=false, got %d", len(sent))
+	}
+}
