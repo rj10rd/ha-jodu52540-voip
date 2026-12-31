@@ -715,11 +715,12 @@ func StartRTPBridge(
 	return b, nil
 }
 
-// rtpTimestampMapper keeps outgoing RTP timestamps RFC 4733 compliant:
-// audio packets advance by 160 (20 ms at 8 kHz), while all packets belonging
-// to the same telephone-event share a single timestamp even if audio is
-// interleaved between them.
+// rtpTimestampMapper keeps outgoing RTP timestamps RFC 4733 compliant while
+// preserving 8 kHz timestamp jumps across carrier DTX silence gaps so LAN
+// jitter buffers do not accumulate delay.
 type rtpTimestampMapper struct {
+	hasAudio     bool
+	lastAudioIn  uint32
 	nextAudioTS  uint32
 	hasDTMF      bool
 	lastDTMFInTS uint32
@@ -734,6 +735,20 @@ func (m *rtpTimestampMapper) next(isDTMF bool, marker bool, inTS uint32) uint32 
 			m.dtmfOutTS = m.nextAudioTS
 		}
 		return m.dtmfOutTS
+	}
+	if !m.hasAudio {
+		m.hasAudio = true
+		m.lastAudioIn = inTS
+		out := m.nextAudioTS
+		m.nextAudioTS += 160
+		return out
+	}
+	delta := inTS - m.lastAudioIn
+	m.lastAudioIn = inTS
+	if delta >= 480 && delta <= 480000 {
+		out := m.nextAudioTS - 160 + delta
+		m.nextAudioTS = out + 160
+		return out
 	}
 	out := m.nextAudioTS
 	m.nextAudioTS += 160
